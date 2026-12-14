@@ -17,14 +17,14 @@ export function resolveEmbeddedSignupWabaId(data: {
 }): EmbeddedSignupWabaResolution {
   if (Array.isArray(data.messaging_account_ids)) {
     const ids = [...new Set(data.messaging_account_ids.filter(
-      (id): id is string => typeof id === 'string' && /^\\d+$/.test(id),
+      (id): id is string => typeof id === 'string' && /^\d+$/.test(id),
     ))]
 
     if (ids.length > 1) return { status: 'ambiguous' }
     if (ids.length === 1) return { status: 'ready', wabaId: ids[0] }
   }
 
-  if (typeof data.waba_id === 'string' && /^\\d+$/.test(data.waba_id)) {
+  if (typeof data.waba_id === 'string' && /^\d+$/.test(data.waba_id)) {
     return { status: 'ready', wabaId: data.waba_id }
   }
 
