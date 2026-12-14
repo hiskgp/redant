@@ -125,6 +125,7 @@ export function EmbeddedWhatsAppSignup({ disabled, onConnected }: Props) {
           ...(code ? { code } : { access_token: accessToken }),
           waba_id: sessionWaba.wabaId,
           phone_number_id: data.phone_number_id,
+          is_on_biz_app: data.is_on_biz_app === true,
           business_id: data.business_id ?? data.businessId ?? null,
         }),
       })
@@ -179,6 +180,7 @@ export function EmbeddedWhatsAppSignup({ disabled, onConnected }: Props) {
         dataRef.current = {
           ...sessionData,
           waba_id: resolvedWaba.status === 'ready' ? resolvedWaba.wabaId : undefined,
+          is_on_biz_app: data.event === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING' || sessionData.is_on_biz_app === true,
         }
         if (resolvedWaba.status === 'ambiguous') {
           clearCompletionTimeout()
