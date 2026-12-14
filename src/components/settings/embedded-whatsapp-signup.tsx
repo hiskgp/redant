@@ -108,7 +108,8 @@ export function EmbeddedWhatsAppSignup({ disabled, onConnected }: Props) {
     const code = codeRef.current
     const accessToken = accessTokenRef.current
     const data = dataRef.current
-    const sessionWaba = data ? resolveEmbeddedSignupWabaId(data) : { status: 'missing' as const }
+    if (!data) return
+    const sessionWaba = resolveEmbeddedSignupWabaId(data)
     if ((!code && !accessToken) || sessionWaba.status !== 'ready' || submittedRef.current) return
 
     clearCompletionTimeout()
