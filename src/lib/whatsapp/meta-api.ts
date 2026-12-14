@@ -319,6 +319,68 @@ export async function getSubscribedApps(
 }
 
 // ============================================================
+// WhatsApp Business App Coexistence
+// ============================================================
+
+export type CoexistenceSyncType = 'smb_app_state_sync' | 'history'
+
+export interface RequestCoexistenceSyncArgs {
+  phoneNumberId: string
+  accessToken: string
+  syncType: CoexistenceSyncType
+}
+
+/**
+ * Request the one-time Business App contacts or chat-history sync.
+ * Meta delivers the resulting data asynchronously through the matching
+ * WABA webhook fields; this function only starts the sync and returns its
+ * request id for diagnostics.
+ */
+export async function requestCoexistenceSync(
+  args: RequestCoexistenceSyncArgs
+): Promise<{ requestId: string }> {
+  const { phoneNumberId, accessToken, syncType } = args
+  const response = await fetch(`${META_API_BASE}/${phoneNumberId}/smb_app_data`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      sync_type: syncType,
+    }),
+  })
+  if (!response.ok) {
+    await throwMetaError(response, `Coexistence ${syncType} sync request failed: ${response.status}`)
+  }
+  const data = await response.json() as { request_id?: string }
+  if (typeof data.request_id !== 'string' || !data.request_id) {
+    throw new Error(`Meta accepted ${syncType} sync but returned no request_id.`)
+  }
+  return { requestId: data.request_id }
+}
+
+/**
+ * Read the authoritative Meta-side state for a phone number. Coexistence
+ * is confirmed only when is_on_biz_app=true and platform_type=CLOUD_API.
+ */
+export async function getCoexistencePhoneStatus(args: {
+  phoneNumberId: string
+  accessToken: string
+}): Promise<{ id: string; is_on_biz_app?: boolean; platform_type?: string }> {
+  const { phoneNumberId, accessToken } = args
+  const response = await fetch(
+    `${META_API_BASE}/${phoneNumberId}?fields=id,is_on_biz_app,platform_type`,
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+  )
+  if (!response.ok) {
+    await throwMetaError(response, `Coexistence status lookup failed: ${response.status}`)
+  }
+  return response.json()
+}
+
+// ============================================================
 // Sending
 // ============================================================
 
