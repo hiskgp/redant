@@ -346,7 +346,6 @@ async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
           continue
         }
         const config = configs[0]
-        const accessToken = decrypt(config.access_token)
 
         if (change.field === 'smb_app_state_sync') {
           await processCoexistenceContactSync(value, config.account_id, config.user_id)
