@@ -3,7 +3,7 @@ import { NextResponse } from 'next/server'
 import { ForbiddenError, requireRole, UnauthorizedError } from '@/lib/auth/account'
 import { createClient as createAdminClient } from '@supabase/supabase-js'
 import { encrypt } from '@/lib/whatsapp/encryption'
-import { listWabaPhoneNumbers, subscribeWabaToApp, verifyPhoneNumber } from '@/lib/whatsapp/meta-api'
+import { getCoexistencePhoneStatus, listWabaPhoneNumbers, requestCoexistenceSync, subscribeWabaToApp, verifyPhoneNumber } from '@/lib/whatsapp/meta-api'
 
 const META_API_VERSION = 'v25.0'
 const GRAPH = `https://graph.facebook.com/${META_API_VERSION}`
@@ -126,6 +126,7 @@ export async function POST(request: Request) {
     const accessTokenFromClient = typeof body.access_token === 'string' ? body.access_token.trim() : ''
     const wabaId = typeof body.waba_id === 'string' ? body.waba_id.trim() : ''
     let phoneNumberId = typeof body.phone_number_id === 'string' ? body.phone_number_id.trim() : ''
+    const requestedCoexistence = body.is_on_biz_app === true
 
     if ((!code && !accessTokenFromClient) || !/^\d+$/.test(wabaId)) {
       signupLog('warn', 'signup.invalid_meta_response', requestId, { has_code: Boolean(code), has_client_token: Boolean(accessTokenFromClient), has_waba_id: /^\d+$/.test(wabaId), http_status: 400 })
@@ -255,6 +256,91 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Meta connection succeeded, but RedANT could not save the connection.', request_id: requestId }, { status: 500 })
     }
 
+    // Coexistence sync is a one-time operation per number and must be
+    // requested within 24 hours. Never trust the browser flag alone: verify
+    // Meta's authoritative phone-number state before starting either sync.
+    let coexistenceStatus: 'not_applicable' | 'verification_pending' | 'sync_requested' | 'sync_failed' = 'not_applicable'
+    if (requestedCoexistence) {
+      try {
+        const phoneStatus = await getCoexistencePhoneStatus({ phoneNumberId, accessToken })
+        if (phoneStatus.is_on_biz_app === true && phoneStatus.platform_type === 'CLOUD_API') {
+          coexistenceStatus = 'sync_requested'
+          const { data: syncRow, error: syncLookupError } = await admin()
+            .from('whatsapp_coexistence_sync')
+            .select('contacts_sync_status, history_sync_status')
+            .eq('phone_number_id', phoneNumberId)
+            .maybeSingle()
+
+          if (syncLookupError) throw syncLookupError
+
+          if (!syncRow) {
+            const { error: syncInsertError } = await admin()
+              .from('whatsapp_coexistence_sync')
+              .insert({
+                account_id: accountId,
+                phone_number_id: phoneNumberId,
+                waba_id: wabaId,
+              })
+            if (syncInsertError && syncInsertError.code !== '23505') throw syncInsertError
+          }
+
+          const { data: currentSync, error: currentSyncError } = await admin()
+            .from('whatsapp_coexistence_sync')
+            .select('contacts_sync_status, history_sync_status')
+            .eq('phone_number_id', phoneNumberId)
+            .maybeSingle()
+          if (currentSyncError || !currentSync) throw currentSyncError ?? new Error('Coexistence sync state could not be loaded.')
+
+          if (currentSync.contacts_sync_status === 'not_requested') {
+            try {
+              const result = await requestCoexistenceSync({ phoneNumberId, accessToken, syncType: 'smb_app_state_sync' })
+              await admin().from('whatsapp_coexistence_sync').update({
+                contacts_sync_status: 'requested',
+                contacts_request_id: result.requestId,
+                updated_at: new Date().toISOString(),
+              }).eq('phone_number_id', phoneNumberId)
+            } catch (error) {
+              await admin().from('whatsapp_coexistence_sync').update({
+                contacts_sync_status: 'failed',
+                last_error: safeLogText(error instanceof Error ? error.message : String(error)),
+                updated_at: new Date().toISOString(),
+              }).eq('phone_number_id', phoneNumberId)
+              coexistenceStatus = 'sync_failed'
+              signupLog('error', 'coexistence.contacts_sync_request_failed', requestId, {}, error)
+            }
+          }
+
+          if (currentSync.history_sync_status === 'not_requested') {
+            try {
+              const result = await requestCoexistenceSync({ phoneNumberId, accessToken, syncType: 'history' })
+              await admin().from('whatsapp_coexistence_sync').update({
+                history_sync_status: 'requested',
+                history_request_id: result.requestId,
+                updated_at: new Date().toISOString(),
+              }).eq('phone_number_id', phoneNumberId)
+            } catch (error) {
+              await admin().from('whatsapp_coexistence_sync').update({
+                history_sync_status: 'failed',
+                last_error: safeLogText(error instanceof Error ? error.message : String(error)),
+                updated_at: new Date().toISOString(),
+              }).eq('phone_number_id', phoneNumberId)
+              coexistenceStatus = 'sync_failed'
+              signupLog('error', 'coexistence.history_sync_request_failed', requestId, {}, error)
+            }
+          }
+        } else {
+          coexistenceStatus = 'not_applicable'
+          signupLog('warn', 'coexistence.meta_phone_state_not_confirmed', requestId, {
+            is_on_biz_app: phoneStatus.is_on_biz_app === true,
+            platform_type: phoneStatus.platform_type ?? 'unknown',
+          })
+        }
+      } catch (error) {
+        coexistenceStatus = 'verification_pending'
+        signupLog('error', 'coexistence.phone_state_verification_failed', requestId, {}, error)
+      }
+    }
+
     signupLog('info', 'signup.completed', requestId, { webhook_verify_token_configured: Boolean(verifyToken) })
 
     return NextResponse.json({
@@ -265,6 +351,7 @@ export async function POST(request: Request) {
       waba_id: wabaId,
       phone_number_id: phoneNumberId,
       webhook_verify_token_configured: Boolean(verifyToken),
+      coexistence_status: coexistenceStatus,
     })
   } catch (error) {
     if (error instanceof UnauthorizedError || error instanceof ForbiddenError) {
