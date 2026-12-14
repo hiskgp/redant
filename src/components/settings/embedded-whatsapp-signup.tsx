@@ -5,6 +5,7 @@ import { CheckCircle2, Loader2, MessageCircle, AlertTriangle } from 'lucide-reac
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { resolveEmbeddedSignupWabaId } from '@/lib/whatsapp/embedded-signup-session'
 
 declare global {
   interface Window {
@@ -24,6 +25,8 @@ type SignupData = {
   waba_id?: string
   business_id?: string
   businessId?: string
+  messaging_account_ids?: string[]
+  is_on_biz_app?: boolean
 }
 
 type SignupDiagnosticEvent = 'login_callback_missing_credentials' | 'login_launch_exception' | 'session_cancelled' | 'session_error' | 'signup_completion_timeout'
@@ -75,7 +78,7 @@ export function EmbeddedWhatsAppSignup({ disabled, onConnected }: Props) {
     clearCompletionTimeout()
     completionTimeoutRef.current = setTimeout(() => {
       const hasCode = Boolean(codeRef.current || accessTokenRef.current)
-      const hasWaba = Boolean(dataRef.current?.waba_id)
+      const hasWaba = dataRef.current ? resolveEmbeddedSignupWabaId(dataRef.current).status === 'ready' : false
       void reportSignupDiagnostic('signup_completion_timeout', {
         stage,
         has_code: hasCode,
@@ -105,7 +108,9 @@ export function EmbeddedWhatsAppSignup({ disabled, onConnected }: Props) {
     const code = codeRef.current
     const accessToken = accessTokenRef.current
     const data = dataRef.current
-    if ((!code && !accessToken) || !data?.waba_id || submittedRef.current) return
+    if (!data) return
+    const sessionWaba = resolveEmbeddedSignupWabaId(data)
+    if ((!code && !accessToken) || sessionWaba.status !== 'ready' || submittedRef.current) return
 
     clearCompletionTimeout()
     submittedRef.current = true
@@ -119,8 +124,9 @@ export function EmbeddedWhatsAppSignup({ disabled, onConnected }: Props) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...(code ? { code } : { access_token: accessToken }),
-          waba_id: data.waba_id,
+          waba_id: sessionWaba.wabaId,
           phone_number_id: data.phone_number_id,
+          is_on_biz_app: data.is_on_biz_app === true,
           business_id: data.business_id ?? data.businessId ?? null,
         }),
       })
@@ -170,9 +176,23 @@ export function EmbeddedWhatsAppSignup({ disabled, onConnected }: Props) {
       if (data?.type !== 'WA_EMBEDDED_SIGNUP') return
 
       if (data.event === 'PARTNER_ADDED' || data.event === 'FINISH' || data.event === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING') {
-        dataRef.current = { ...(dataRef.current ?? {}), ...(data.data ?? {}) }
+        const sessionData = { ...(dataRef.current ?? {}), ...(data.data ?? {}) }
+        const resolvedWaba = resolveEmbeddedSignupWabaId(sessionData)
+        dataRef.current = {
+          ...sessionData,
+          waba_id: resolvedWaba.status === 'ready' ? resolvedWaba.wabaId : undefined,
+          is_on_biz_app: data.event === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING' || sessionData.is_on_biz_app === true,
+        }
+        if (resolvedWaba.status === 'ambiguous') {
+          clearCompletionTimeout()
+          submittedRef.current = false
+          setBusy(false)
+          setMessage('')
+          setError('Meta shared more than one WhatsApp account with RedANT. This connection currently supports one WABA per signup; please contact RedANT support before retrying.')
+          return
+        }
         setError('')
-        if ((codeRef.current || accessTokenRef.current) && dataRef.current.waba_id) {
+        if ((codeRef.current || accessTokenRef.current) && resolvedWaba.status === 'ready') {
           void completeSignup()
         } else if (!codeRef.current && !accessTokenRef.current) {
           setMessage('Meta finished setup. Waiting for the authorization response…')
@@ -305,7 +325,8 @@ export function EmbeddedWhatsAppSignup({ disabled, onConnected }: Props) {
           }
           codeRef.current = code ?? null
           accessTokenRef.current = accessToken ?? null
-          if (dataRef.current?.waba_id) void completeSignup()
+          const resolvedWaba = dataRef.current ? resolveEmbeddedSignupWabaId(dataRef.current) : { status: 'missing' as const }
+          if (resolvedWaba.status === 'ready') void completeSignup()
             else armCompletionTimeout('waiting_for_waba')
           })().catch((callbackError) => {
             console.error('[RedANT] Meta login callback failed:', callbackError)
@@ -320,10 +341,9 @@ export function EmbeddedWhatsAppSignup({ disabled, onConnected }: Props) {
           response_type: 'code',
           override_default_response_type: true,
           extras: {
-            // v4 uses the saved Login for Business configuration for products and permissions.
-            // Keep featureType so eligible WhatsApp Business App users can choose Coexistence.
-            setup: {},
-            featureType: 'whatsapp_business_app_onboarding',
+            // Embedded Signup v5 enables WhatsApp Business App Coexistence by default.
+            // The v5 session payload uses messaging_account_ids instead of waba_id.
+            version: 'v5',
           },
         },
       )

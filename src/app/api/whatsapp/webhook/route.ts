@@ -104,18 +104,33 @@ interface WhatsAppWebhookEntry {
   changes: Array<{
     value: {
       messaging_product: string
-      metadata: {
-        display_phone_number: string
-        phone_number_id: string
+      metadata?: {
+        display_phone_number?: string
+        phone_number_id?: string
       }
       contacts?: Array<{
-        profile: { name?: string; username?: string }
+        profile?: { name?: string; username?: string }
         /** Absent for a username-only sender — see WhatsAppMessage.from. */
         wa_id?: string
         user_id?: string
         parent_user_id?: string
       }>
       messages?: WhatsAppMessage[]
+      /** Coexistence contact-book sync from the WhatsApp Business App. */
+      state_sync?: Array<{
+        type?: string
+        action?: string
+        contact?: { full_name?: string; first_name?: string; phone_number?: string }
+      }>
+      /** Coexistence messages sent by the business from its app. */
+      message_echoes?: Array<WhatsAppMessage & { to?: string }>
+      /** One-time historical conversation backfill. */
+      history?: Array<{
+        metadata?: { phase?: number; chunk_order?: number; progress?: number }
+        threads?: Array<{ id?: string; messages?: Array<WhatsAppMessage & { to?: string }> }>
+        errors?: Array<{ code?: number; title?: string; message?: string }>
+      }>
+      event?: string
       statuses?: Array<{
         id: string
         status: string
@@ -303,6 +318,57 @@ async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
 
       const value = change.value
 
+      // Coexistence webhooks use separate fields and do not carry the
+      // standard messages[] + contacts[] envelope. Route them before the
+      // ordinary Cloud API handler or these events would be acknowledged
+      // and silently discarded.
+      if (
+        change.field === 'history' ||
+        change.field === 'smb_app_state_sync' ||
+        change.field === 'smb_message_echoes'
+      ) {
+        const phoneNumberId = value.metadata?.phone_number_id
+        if (!phoneNumberId) {
+          console.error('[coexistence] webhook is missing metadata.phone_number_id:', change.field)
+          continue
+        }
+        const { data: configs, error: configError } = await supabaseAdmin()
+          .from('whatsapp_config')
+          .select('*')
+          .eq('phone_number_id', phoneNumberId)
+          .limit(2)
+        if (configError || !configs || configs.length !== 1) {
+          console.error('[coexistence] could not resolve a unique WhatsApp config:', {
+            field: change.field,
+            has_config_error: Boolean(configError),
+            matches: configs?.length ?? 0,
+          })
+          continue
+        }
+        const config = configs[0]
+
+        if (change.field === 'smb_app_state_sync') {
+          await processCoexistenceContactSync(value, config.account_id, config.user_id)
+        } else if (change.field === 'smb_message_echoes') {
+          await processCoexistenceMessageEchoes(value, config)
+        } else {
+          await processCoexistenceHistory(value, config)
+        }
+        continue
+      }
+
+      if (change.field === 'account_update') {
+        const event = typeof value.event === 'string' ? value.event : ''
+        if (event === 'PARTNER_REMOVED') {
+          const { error } = await supabaseAdmin()
+            .from('whatsapp_config')
+            .update({ status: 'disconnected', updated_at: new Date().toISOString() })
+            .eq('waba_id', entry.id)
+          if (error) console.error('[coexistence] failed to mark disconnected WABA:', error.message)
+        }
+        continue
+      }
+
       // Handle status updates
       if (value.statuses) {
         for (const status of value.statuses) {
@@ -311,7 +377,7 @@ async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
       }
 
       // Handle incoming messages
-      if (!value.messages || !value.contacts) continue
+      if (!value.messages || !value.contacts || !value.metadata?.phone_number_id) continue
 
       const phoneNumberId = value.metadata.phone_number_id
 
@@ -375,6 +441,215 @@ async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
           config.mirror_inbound_media !== false
         )
       }
+    }
+  }
+}
+
+// ============================================================
+// WhatsApp Business App Coexistence webhook processing
+// ============================================================
+
+type CoexistenceConfig = {
+  account_id: string
+  user_id: string
+  phone_number_id: string
+  access_token: string
+  mirror_inbound_media?: boolean
+}
+
+async function processCoexistenceContactSync(
+  value: {
+    state_sync?: Array<{
+      type?: string
+      action?: string
+      contact?: { full_name?: string; first_name?: string; phone_number?: string }
+    }>
+  },
+  accountId: string,
+  configOwnerUserId: string,
+) {
+  for (const item of value.state_sync ?? []) {
+    if (item.type !== 'contact' || !item.contact?.phone_number) continue
+    // Do not delete CRM contacts when the app's address book removes an
+    // entry. The sync is an import/update signal, not CRM data ownership.
+    if (item.action && /delete|remove/i.test(item.action)) continue
+
+    const phone = normalizePhone(item.contact.phone_number)
+    if (!phone) continue
+    const name = item.contact.full_name?.trim() || item.contact.first_name?.trim() || ''
+    const identity = resolveInboundIdentity(
+      { from: phone },
+      { wa_id: phone, profile: name ? { name } : undefined },
+    )
+    const result = await findOrCreateContact(accountId, configOwnerUserId, identity)
+    if (!result) {
+      console.error('[coexistence] contact sync failed for a contact record')
+    }
+  }
+}
+
+async function persistCoexistenceMessage(args: {
+  message: WhatsAppMessage
+  customerPhone: string
+  senderType: 'customer' | 'agent'
+  config: CoexistenceConfig
+}) {
+  const { message, customerPhone, senderType, config } = args
+  const phone = normalizePhone(customerPhone)
+  if (!phone || !message.id) return
+
+  const identity = resolveInboundIdentity(
+    { from: phone },
+    { wa_id: phone },
+  )
+  const contactResult = await findOrCreateContact(config.account_id, config.user_id, identity)
+  if (!contactResult) return
+  const conversationResult = await findOrCreateConversation(
+    config.account_id,
+    config.user_id,
+    contactResult.contact.id,
+  )
+  if (!conversationResult) return
+
+  const accessToken = decrypt(config.access_token)
+  const parsed = await parseMessageContent(
+    message,
+    accessToken,
+    config.mirror_inbound_media === false ? null : { accountId: config.account_id },
+  )
+  const allowed = new Set([
+    'text', 'image', 'document', 'audio', 'video',
+    'location', 'template', 'interactive',
+  ])
+  const contentType = allowed.has(message.type)
+    ? message.type
+    : message.type === 'sticker'
+      ? 'image'
+      : message.type === 'button'
+        ? 'interactive'
+        : 'text'
+  const parsedTimestamp = Number.parseInt(message.timestamp, 10)
+  const createdAt = Number.isFinite(parsedTimestamp)
+    ? new Date(parsedTimestamp * 1000).toISOString()
+    : new Date().toISOString()
+
+  const { error: insertError } = await supabaseAdmin()
+    .from('messages')
+    .upsert({
+      conversation_id: conversationResult.conversation.id,
+      sender_type: senderType,
+      content_type: contentType,
+      content_text: parsed.contentText,
+      media_url: parsed.mediaUrl,
+      media_type: parsed.mediaType,
+      message_id: message.id,
+      status: senderType === 'agent' ? 'sent' : 'delivered',
+      created_at: createdAt,
+      reply_to_message_id: null,
+      interactive_reply_id: parsed.interactiveReplyId,
+    }, { onConflict: 'conversation_id,message_id', ignoreDuplicates: true })
+
+  if (insertError) {
+    console.error('[coexistence] message persistence failed:', insertError.message)
+    return
+  }
+
+  // History arrives in old-to-new chunks and can be replayed. Only move
+  // the conversation's summary forward; never let an older chunk replace
+  // a more recent last_message_at value.
+  const { data: currentConversation } = await supabaseAdmin()
+    .from('conversations')
+    .select('last_message_at')
+    .eq('id', conversationResult.conversation.id)
+    .maybeSingle()
+  const currentTime = currentConversation?.last_message_at
+    ? new Date(currentConversation.last_message_at).getTime()
+    : 0
+  const incomingTime = new Date(createdAt).getTime()
+  if (incomingTime >= currentTime) {
+    const { error: summaryError } = await supabaseAdmin()
+      .from('conversations')
+      .update({
+        last_message_text: parsed.contentText || `[${contentType}]`,
+        last_message_at: createdAt,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', conversationResult.conversation.id)
+    if (summaryError) console.error('[coexistence] conversation summary update failed:', summaryError.message)
+  }
+}
+
+async function processCoexistenceMessageEchoes(
+  value: {
+    message_echoes?: Array<WhatsAppMessage & { to?: string }>
+    metadata?: { display_phone_number?: string; phone_number_id?: string }
+  },
+  config: CoexistenceConfig,
+) {
+  for (const echo of value.message_echoes ?? []) {
+    if (!echo.to) continue
+    await persistCoexistenceMessage({
+      message: echo,
+      customerPhone: echo.to,
+      senderType: 'agent',
+      config,
+    })
+  }
+}
+
+async function processCoexistenceHistory(
+  value: {
+    history?: Array<{
+      metadata?: { phase?: number; chunk_order?: number; progress?: number }
+      threads?: Array<{ id?: string; messages?: Array<WhatsAppMessage & { to?: string }> }>
+      errors?: Array<{ code?: number; title?: string; message?: string }>
+    }>
+    metadata?: { display_phone_number?: string; phone_number_id?: string }
+  },
+  config: CoexistenceConfig,
+) {
+  for (const batch of value.history ?? []) {
+    for (const error of batch.errors ?? []) {
+      if (error.code === 2593109) {
+        await supabaseAdmin()
+          .from('whatsapp_coexistence_sync')
+          .update({
+            history_sync_status: 'declined',
+            last_error: 'The business declined WhatsApp chat-history sharing.',
+            updated_at: new Date().toISOString(),
+          })
+          .eq('phone_number_id', config.phone_number_id)
+      } else {
+        console.warn('[coexistence] history sync reported an error:', error.code, error.title)
+      }
+    }
+
+    for (const thread of batch.threads ?? []) {
+      const customerPhone = thread.id
+      if (!customerPhone) continue
+      for (const message of thread.messages ?? []) {
+        const businessPhone = normalizePhone(value.metadata?.display_phone_number ?? '')
+        const isBusinessSender = normalizePhone(message.from ?? '') === businessPhone
+        await persistCoexistenceMessage({
+          message,
+          customerPhone,
+          senderType: isBusinessSender ? 'agent' : 'customer',
+          config,
+        })
+      }
+    }
+
+    const progress = batch.metadata?.progress
+    if (typeof progress === 'number' && Number.isFinite(progress)) {
+      const boundedProgress = Math.max(0, Math.min(100, Math.round(progress)))
+      await supabaseAdmin()
+        .from('whatsapp_coexistence_sync')
+        .update({
+          history_progress: boundedProgress,
+          ...(boundedProgress === 100 ? { history_sync_status: 'complete' } : {}),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('phone_number_id', config.phone_number_id)
     }
   }
 }
